@@ -69,6 +69,24 @@ class TestProfileManager(unittest.TestCase):
         self.assertFalse(health.is_running)
         self.assertIsNone(health.pid)
 
+    def test_ensure_background_service_executes_wrapper_directly(self):
+        """Daemon wrapper scripts on PATH must not be invoked via python interpreter."""
+        from unittest.mock import patch
+
+        wrapper_path = os.path.join(self.mock.root, "lenovo-conservation-daemon")
+        with open(wrapper_path, "w", encoding="utf-8") as f:
+            f.write("#!/usr/bin/env bash\nexit 0\n")
+        os.chmod(wrapper_path, 0o755)
+
+        with patch("lenovo_conservation.profile_manager.shutil.which", side_effect=lambda name: wrapper_path if name == "lenovo-conservation-daemon" else None), \
+             patch("lenovo_conservation.profile_manager.subprocess.Popen") as mock_popen:
+            started = self.mgr.ensure_background_service_running()
+
+        self.assertTrue(started)
+        mock_popen.assert_called_once()
+        cmd = mock_popen.call_args[0][0]
+        self.assertEqual(cmd, [wrapper_path, "--daemon"])
+
 
 if __name__ == "__main__":
     unittest.main()

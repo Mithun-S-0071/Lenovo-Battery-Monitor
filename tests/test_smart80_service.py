@@ -168,6 +168,101 @@ class TestSmart80Service(unittest.TestCase):
         svc2.detector = self.detector
         self.assertEqual(svc2.persistent_state.active_profile, ChargingProfile.SMART_80.value)
 
+    def test_concurrent_save_state_thread_safe(self):
+        """Concurrent save_state calls from multiple threads must not race or leave temp files."""
+        import json
+        import threading
+
+        state_file = os.path.join(self.mock.root, "concurrent_state.json")
+        pid_file = os.path.join(self.mock.root, "concurrent.pid")
+        svc = LenovoConservationService(
+            state_file=state_file,
+            pid_file=pid_file,
+            detector=self.detector,
+            controller=self.ctrl,
+        )
+
+        errors = []
+
+        def worker(idx: int):
+            try:
+                for i in range(25):
+                    svc.persistent_state.last_action = f"worker-{idx}-{i}"
+                    svc.save_state()
+            except Exception as exc:
+                errors.append(exc)
+
+        threads = [threading.Thread(target=worker, args=(i,)) for i in range(4)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+
+        self.assertEqual(errors, [])
+        with open(state_file, "r", encoding="utf-8") as f:
+            loaded = json.load(f)
+        self.assertIn("active_profile", loaded)
+        leftover_tmps = [fn for fn in os.listdir(self.mock.root) if ".tmp." in fn]
+        self.assertEqual(leftover_tmps, [])
+
+    def test_daemon_reloads_external_state_changes(self):
+        """Running service reloads state.json when GUI/CLI changes profile or thresholds."""
+        import time
+
+        state_file = os.path.join(self.mock.root, "reload_state.json")
+        pid_file = os.path.join(self.mock.root, "reload.pid")
+
+        daemon_svc = LenovoConservationService(
+            state_file=state_file,
+            pid_file=pid_file,
+            detector=self.detector,
+            controller=self.ctrl,
+        )
+        daemon_svc.set_active_profile(ChargingProfile.SMART_80)
+
+        # Simulate GUI/CLI switching profile to full_charge and updating thresholds
+        time.sleep(0.02)
+        gui_svc = LenovoConservationService(
+            state_file=state_file,
+            pid_file=pid_file,
+            detector=self.detector,
+            controller=self.ctrl,
+        )
+        gui_svc.persistent_state.smart80_upper = 82
+        gui_svc.persistent_state.smart80_lower = 76
+        res = gui_svc.set_active_profile(ChargingProfile.FULL_CHARGE)
+        self.assertTrue(res.success)
+
+        # Daemon receives power supply event: must reload full_charge, NOT overwrite back to smart_80
+        snap80 = self._make_snapshot(capacity=80, ac_online=True)
+        daemon_svc._on_power_supply_change(snap80)
+
+        self.assertEqual(daemon_svc.persistent_state.active_profile, ChargingProfile.FULL_CHARGE.value)
+        self.assertEqual(daemon_svc.smart80.upper_threshold, 82)
+        self.assertEqual(daemon_svc.smart80.lower_threshold, 76)
+        # Conservation mode must remain 0 (full_charge) instead of being forced to 1
+        self.assertEqual(self.ctrl.get_conservation_mode(self.cm_path), 0)
+
+    def test_smart80_activation_fails_when_hardware_inaccessible(self):
+        """Activating Smart 80% reports failure when sysfs interface cannot be written."""
+        ro_cm_path = self.mock.setup_ideapad_conservation(initial_value=0, writable=False)
+        self.mock.setup_battery("BAT0", capacity=82, status="Charging")
+        state_file = os.path.join(self.mock.root, "err_state.json")
+        pid_file = os.path.join(self.mock.root, "err.pid")
+
+        svc = LenovoConservationService(
+            state_file=state_file,
+            pid_file=pid_file,
+            detector=self.detector,
+            controller=self.ctrl,
+        )
+        svc.caps.interface_path = ro_cm_path
+        svc.smart80.update_capabilities(svc.caps)
+
+        res = svc.set_active_profile(ChargingProfile.SMART_80)
+        self.assertFalse(res.success)
+        self.assertTrue(res.requires_elevation)
+
 
 if __name__ == "__main__":
     unittest.main()

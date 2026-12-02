@@ -15,6 +15,7 @@ import time
 from dataclasses import dataclass
 from typing import Callable, List, Optional
 
+from lenovo_conservation.ec_reader import ECBatteryData, parse_ec_bytes
 from lenovo_conservation.hardware_detection import (
     ACAdapterInfo,
     BatteryInfo,
@@ -24,6 +25,43 @@ from lenovo_conservation.hardware_detection import (
 logger = logging.getLogger("lenovo_conservation.monitor")
 
 
+def _enrich_battery_from_ec(bat: BatteryInfo, ec: ECBatteryData) -> None:
+    """Supplement missing sysfs battery attributes using validated EC register data."""
+    if (
+        bat.design_capacity_wh
+        and ec.design_capacity_wh
+        and abs(bat.design_capacity_wh - ec.design_capacity_wh) > max(5.0, bat.design_capacity_wh * 0.25)
+    ):
+        return
+
+    if bat.temperature_c is None and ec.temperature_c is not None:
+        bat.temperature_c = ec.temperature_c
+        bat.temperature_source = "Embedded Controller (ec_sys)"
+
+    if (bat.cycle_count is None or bat.cycle_count == 0) and ec.cycle_count is not None:
+        bat.cycle_count = ec.cycle_count
+
+    if ec.voltage_mv is not None:
+        ec_uv = ec.voltage_mv * 1000
+        if bat.voltage_now is None or abs(bat.voltage_now - ec_uv) <= max(500_000, int(bat.voltage_now * 0.05)):
+            bat.voltage_now = ec_uv
+
+    if bat.energy_full_design is None and ec.design_capacity_wh is not None:
+        bat.energy_full_design = int(round(ec.design_capacity_wh * 1_000_000))
+
+    if bat.energy_full is None and ec.full_capacity_wh is not None:
+        bat.energy_full = int(round(ec.full_capacity_wh * 1_000_000))
+
+    if (not bat.manufacturer or bat.manufacturer == "Unknown") and ec.manufacturer:
+        bat.manufacturer = ec.manufacturer
+
+    if bat.manufacture_date is None and ec.manufacture_date:
+        bat.manufacture_date = ec.manufacture_date
+
+    if bat.first_use_date is None and ec.first_use_date:
+        bat.first_use_date = ec.first_use_date
+
+
 @dataclass
 class PowerSupplySnapshot:
     """Current snapshot of power supplies and battery status."""
@@ -31,6 +69,7 @@ class PowerSupplySnapshot:
     ac_online: bool
     batteries: List[BatteryInfo]
     ac_adapters: List[ACAdapterInfo]
+    sudo_access_active: bool = False
 
     @property
     def primary_battery(self) -> Optional[BatteryInfo]:
@@ -58,10 +97,12 @@ class BatteryMonitor:
         detector: Optional[HardwareDetector] = None,
         poll_interval_ac: float = 10.0,
         poll_interval_bat: float = 30.0,
+        privileged_helper=None,
     ):
         self.detector = detector or HardwareDetector()
         self.poll_interval_ac = poll_interval_ac
         self.poll_interval_bat = poll_interval_bat
+        self.helper = privileged_helper
 
         self._callbacks: List[Callable[[PowerSupplySnapshot], None]] = []
         self._running = False
@@ -83,15 +124,45 @@ class BatteryMonitor:
             if cb in self._callbacks:
                 self._callbacks.remove(cb)
 
+    @property
+    def is_sudo_ec_active(self) -> bool:
+        """Return True if running with elevated EC access."""
+        return bool(self.helper and self.helper.is_sudo_ec_active)
+
+    def enable_sudo_ec(self) -> tuple[bool, str]:
+        """Enable elevated EC access via privileged helper."""
+        if not self.helper:
+            return False, "Privileged helper is not configured."
+        return self.helper.enable_sudo_ec()
+
+    def disable_sudo_ec(self) -> None:
+        """Disable elevated EC access and close helper bridge."""
+        if self.helper:
+            self.helper.disable_sudo_ec()
+
     def get_snapshot(self) -> PowerSupplySnapshot:
         """Read current battery and AC state immediately."""
         bats, acs = self.detector.scan_power_supplies()
         ac_online = any(ac.online for ac in acs)
+        sudo_active = self.is_sudo_ec_active
+
+        if sudo_active and bats:
+            raw_ec, err = self.helper.read_ec_bytes()
+            if raw_ec is not None:
+                ec_data = parse_ec_bytes(raw_ec)
+                if ec_data is not None:
+                    primary = next((b for b in bats if b.present), bats[0])
+                    _enrich_battery_from_ec(primary, ec_data)
+            elif err:
+                logger.debug("Elevated EC read returned: %s", err)
+                sudo_active = self.is_sudo_ec_active
+
         snapshot = PowerSupplySnapshot(
             timestamp=time.time(),
             ac_online=ac_online,
             batteries=bats,
             ac_adapters=acs,
+            sudo_access_active=sudo_active,
         )
         with self._lock:
             self._last_snapshot = snapshot
@@ -178,8 +249,9 @@ class BatteryMonitor:
                 socket.SOCK_RAW,
                 15,
             )
-            # Bind to netlink
-            netlink_sock.bind((os.getpid(), 1))
+            # Bind with pid=0 so the kernel assigns a unique port ID even if
+            # multiple monitors exist in the same process.
+            netlink_sock.bind((0, 1))
             netlink_sock.setblocking(False)
         except Exception as e:
             logger.info("Netlink uevent socket not available (%s); relying on sysfs polling fallback", e)
@@ -197,10 +269,21 @@ class BatteryMonitor:
                     data = netlink_sock.recv(4096)
                     decoded = data.decode("utf-8", errors="replace")
                     if "SUBSYSTEM=power_supply" in decoded:
-                        # Debounce slightly and read new snapshot
-                        time.sleep(0.1)
+                        # Debounce burst uevents and drain queued messages
+                        if self._stop_event.wait(timeout=0.1):
+                            break
+                        while True:
+                            try:
+                                netlink_sock.recv(4096)
+                            except BlockingIOError:
+                                break
+                        with self._lock:
+                            prev_snap = self._last_snapshot
                         snap = self.get_snapshot()
-                        self._notify(snap)
+                        if self._has_changed(prev_snap, snap):
+                            self._notify(snap)
+                except BlockingIOError:
+                    continue
                 except (OSError, socket.error):
                     break
         finally:
@@ -208,7 +291,7 @@ class BatteryMonitor:
                 netlink_sock.close()
 
     def _has_changed(self, old: Optional[PowerSupplySnapshot], new: PowerSupplySnapshot) -> bool:
-        """Check if AC status, battery percentage, or charge status changed."""
+        """Check if AC status, battery percentage, charge status, or sudo state changed."""
         if old is None:
             return True
         if old.ac_online != new.ac_online:
@@ -217,6 +300,13 @@ class BatteryMonitor:
             return True
         if old.status != new.status:
             return True
+        if old.sudo_access_active != new.sudo_access_active:
+            return True
         if len(old.batteries) != len(new.batteries):
             return True
+        old_bat = old.primary_battery
+        new_bat = new.primary_battery
+        if old_bat and new_bat:
+            if (old_bat.temperature_c, old_bat.cycle_count) != (new_bat.temperature_c, new_bat.cycle_count):
+                return True
         return False

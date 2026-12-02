@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import os
 from typing import Optional
 
 from PySide6.QtCore import QObject, QRect, Qt, QThread, QTimer, Signal, Slot
@@ -77,10 +78,12 @@ class TemperatureBar(QWidget):
         super().__init__(parent)
         self.setFixedHeight(12)
         self.temp_c: Optional[float] = None
+        self.sudo_active: bool = False
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
 
-    def set_temperature(self, temp_c: Optional[float]) -> None:
+    def set_temperature(self, temp_c: Optional[float], sudo_active: bool = False) -> None:
         self.temp_c = temp_c
+        self.sudo_active = sudo_active
         self.update()
 
     def paintEvent(self, event) -> None:
@@ -94,11 +97,16 @@ class TemperatureBar(QWidget):
         painter.drawRoundedRect(rect, 4, 4)
 
         if self.temp_c is None:
-            painter.setPen(QColor("#6c757d"))
+            painter.setPen(QColor("#f39c12" if not self.sudo_active else "#6c757d"))
             font = painter.font()
             font.setPointSize(8)
             painter.setFont(font)
-            painter.drawText(rect, Qt.AlignCenter, "Hardware sensor not reported by battery")
+            msg = (
+                "Hardware sensor not reported by battery"
+                if self.sudo_active
+                else "Sudo access needed to read battery temperature"
+            )
+            painter.drawText(rect, Qt.AlignCenter, msg)
             return
 
         min_temp = 0.0
@@ -140,14 +148,34 @@ class ProfileWorker(QObject):
         self.finished.emit(res, self.profile.value)
 
 
+class SudoWorker(QObject):
+    """Background worker for non-blocking elevated EC authorization."""
+    finished = Signal(bool, str)
+
+    def __init__(self, profile_mgr: ProfileManager):
+        super().__init__()
+        self.profile_mgr = profile_mgr
+
+    @Slot()
+    def run(self) -> None:
+        ok, err = self.profile_mgr.enable_sudo_ec()
+        self.finished.emit(ok, err)
+
+
 class MainWindow(QMainWindow):
     """Main window for Lenovo Battery Monitor with Lenovo Vantage aesthetic."""
+
+    _monitor_snapshot_received = Signal(object)
 
     def __init__(self, profile_mgr: Optional[ProfileManager] = None):
         super().__init__()
         self.profile_mgr = profile_mgr or ProfileManager()
         self.caps: HardwareCapabilities = self.profile_mgr.caps
         self.cards: dict[str, ProfileCard] = {}
+        self._profile_thread: Optional[QThread] = None
+        self._profile_worker: Optional[ProfileWorker] = None
+        self._sudo_thread: Optional[QThread] = None
+        self._sudo_worker: Optional[SudoWorker] = None
 
         self.setWindowTitle("Lenovo Battery Monitor")
         self.setMinimumSize(850, 680)
@@ -158,7 +186,8 @@ class MainWindow(QMainWindow):
 
         self._init_ui()
 
-        # Connect battery monitor updates
+        # Connect battery monitor updates via queued Qt signal so background threads never touch UI directly
+        self._monitor_snapshot_received.connect(self._update_power_ui)
         self.profile_mgr.monitor.add_callback(self._on_monitor_update)
         self.profile_mgr.monitor.start()
 
@@ -368,6 +397,17 @@ class MainWindow(QMainWindow):
         self.ac_chip_text.setStyleSheet("font-weight: 600; font-size: 12px; color: #ffffff;")
         ac_chip_layout.addWidget(self.ac_chip_text)
         header_layout.addWidget(self.ac_chip)
+
+        # Optional Top-Right Sudo Button for full EC battery telemetry
+        self.sudo_btn = QPushButton("🔓 Run as Sudo")
+        self.sudo_btn.setCursor(Qt.PointingHandCursor)
+        self.sudo_btn.setToolTip(
+            "Optionally authorize sudo access (via pkexec) to read full battery telemetry "
+            "from Embedded Controller (temperature, cycle count, manufacture & first use dates)."
+        )
+        self.sudo_btn.clicked.connect(self._on_sudo_clicked)
+        header_layout.addWidget(self.sudo_btn)
+        self._sync_sudo_button_state()
 
         main_layout.addWidget(header_bar)
 
@@ -585,6 +625,8 @@ class MainWindow(QMainWindow):
         layout.addWidget(self._create_vantage_row("Power adapter", "row_adapter", "--"))
         layout.addWidget(self._create_vantage_row("Power flow rate", "row_power_rate", "--"))
         layout.addWidget(self._create_vantage_row("Voltage", "row_voltage", "--"))
+        layout.addWidget(self._create_vantage_row("Manufacture date", "row_manufacture_date", "--"))
+        layout.addWidget(self._create_vantage_row("First use date", "row_first_use_date", "--"))
         layout.addWidget(self._create_vantage_row("Battery hardware model", "row_model", "--"))
 
         return card
@@ -916,23 +958,34 @@ class MainWindow(QMainWindow):
 
     # --- PROFILE SWITCHING ---
     def _on_profile_clicked(self, profile_val: str) -> None:
+        if self._profile_thread is not None and self._profile_thread.isRunning():
+            return
+
         target_profile = ChargingProfile(profile_val)
 
         for val, card in self.cards.items():
             card.set_selected(val == profile_val)
 
-        self.thread = QThread()
-        self.worker = ProfileWorker(self.profile_mgr, target_profile)
-        self.worker.moveToThread(self.thread)
+        thread = QThread(self)
+        worker = ProfileWorker(self.profile_mgr, target_profile)
+        worker.moveToThread(thread)
 
-        self.thread.started.connect(self.worker.run)
-        self.worker.finished.connect(self._on_profile_applied)
-        self.worker.finished.connect(self.thread.quit)
-        self.worker.finished.connect(self.worker.deleteLater)
-        self.thread.finished.connect(self.thread.deleteLater)
+        thread.started.connect(worker.run)
+        worker.finished.connect(self._on_profile_applied)
+        worker.finished.connect(thread.quit)
+        worker.finished.connect(worker.deleteLater)
+        thread.finished.connect(self._clear_profile_thread)
+        thread.finished.connect(thread.deleteLater)
 
+        self._profile_thread = thread
+        self._profile_worker = worker
         self.status_detail_lbl.setText(f"Applying profile '{target_profile.value}'...")
-        self.thread.start()
+        thread.start()
+
+    @Slot()
+    def _clear_profile_thread(self) -> None:
+        self._profile_thread = None
+        self._profile_worker = None
 
     @Slot(ControlResult, str)
     def _on_profile_applied(self, result: ControlResult, profile_val: str) -> None:
@@ -950,10 +1003,92 @@ class MainWindow(QMainWindow):
 
         self._refresh_ui_state()
 
+    def _sync_sudo_button_state(self) -> None:
+        """Update top-right Run as Sudo button appearance."""
+        if os.geteuid() == 0:
+            self.sudo_btn.setText("🛡️ Running as Root")
+            self.sudo_btn.setEnabled(False)
+            self.sudo_btn.setStyleSheet(
+                "QPushButton { background-color: rgba(46, 204, 113, 0.16); color: #2ecc71; "
+                "border: 1px solid #2ecc71; border-radius: 14px; padding: 5px 12px; "
+                "font-size: 12px; font-weight: 700; }"
+            )
+            return
+
+        active = self.profile_mgr.is_sudo_ec_active
+        self.sudo_btn.setEnabled(True)
+        if active:
+            self.sudo_btn.setText("🛡️ Sudo Active")
+            self.sudo_btn.setStyleSheet(
+                "QPushButton { background-color: rgba(46, 204, 113, 0.16); color: #2ecc71; "
+                "border: 1px solid #2ecc71; border-radius: 14px; padding: 5px 12px; "
+                "font-size: 12px; font-weight: 700; } "
+                "QPushButton:hover { background-color: rgba(46, 204, 113, 0.26); }"
+            )
+        else:
+            self.sudo_btn.setText("🔓 Run as Sudo")
+            self.sudo_btn.setStyleSheet(
+                "QPushButton { background-color: #20242b; color: #f39c12; "
+                "border: 1px solid #f39c12; border-radius: 14px; padding: 5px 12px; "
+                "font-size: 12px; font-weight: 700; } "
+                "QPushButton:hover { background-color: rgba(243, 156, 18, 0.18); }"
+            )
+
+    def _on_sudo_clicked(self) -> None:
+        if os.geteuid() == 0:
+            return
+        if self._sudo_thread is not None and self._sudo_thread.isRunning():
+            return
+
+        if self.profile_mgr.is_sudo_ec_active:
+            self.profile_mgr.disable_sudo_ec()
+            self._sync_sudo_button_state()
+            self._refresh_ui_state()
+            return
+
+        self.sudo_btn.setEnabled(False)
+        self.sudo_btn.setText("⏳ Authorizing...")
+
+        thread = QThread(self)
+        worker = SudoWorker(self.profile_mgr)
+        worker.moveToThread(thread)
+
+        thread.started.connect(worker.run)
+        worker.finished.connect(self._on_sudo_finished)
+        worker.finished.connect(thread.quit)
+        worker.finished.connect(worker.deleteLater)
+        thread.finished.connect(self._clear_sudo_thread)
+        thread.finished.connect(thread.deleteLater)
+
+        self._sudo_thread = thread
+        self._sudo_worker = worker
+        thread.start()
+
+    @Slot()
+    def _clear_sudo_thread(self) -> None:
+        self._sudo_thread = None
+        self._sudo_worker = None
+
+    @Slot(bool, str)
+    def _on_sudo_finished(self, ok: bool, err: str) -> None:
+        self._sync_sudo_button_state()
+        if not ok and err:
+            QMessageBox.warning(
+                self,
+                "Sudo Access Failed",
+                f"Could not enable elevated EC battery telemetry:\n\n{err}",
+            )
+        self._refresh_ui_state()
+
     def _on_monitor_update(self, snapshot: PowerSupplySnapshot) -> None:
-        QTimer.singleShot(0, lambda: self._update_power_ui(snapshot))
+        self._monitor_snapshot_received.emit(snapshot)
+
+    @staticmethod
+    def _missing_text(sudo_active: bool) -> str:
+        return "N/A" if sudo_active else "Sudo access needed"
 
     # --- LIVE DATA UPDATE ---
+    @Slot(object)
     def _update_power_ui(self, snapshot: PowerSupplySnapshot) -> None:
         cap = snapshot.capacity
         status = snapshot.status
@@ -966,6 +1101,9 @@ class MainWindow(QMainWindow):
         bat = snapshot.primary_battery
         if not bat:
             return
+
+        sudo_active = snapshot.sudo_access_active or self.profile_mgr.is_sudo_ec_active
+        missing_lbl = self._missing_text(sudo_active)
 
         # 1. Update Battery Health Card
         health_pct = bat.health_percent
@@ -1020,7 +1158,7 @@ class MainWindow(QMainWindow):
                 charge_ratio = cap / 100.0
             self.health_bar.set_value(charge_ratio, bar_color)
         else:
-            self.health_badge.setText("N/A")
+            self.health_badge.setText(missing_lbl)
             self.health_bar.set_value(cap / 100.0, "#2ecc71")
             self.health_alert_frame.setVisible(False)
 
@@ -1028,10 +1166,10 @@ class MainWindow(QMainWindow):
         rem_str = f"{bat.remaining_capacity_wh:.2f} Wh" if bat.remaining_capacity_wh else f"{bat.capacity}%"
         self.charge_legend.setText(f"🟢 Current charge: {rem_str}")
 
-        full_str = f"{bat.full_charge_capacity_wh:.2f} Wh" if bat.full_charge_capacity_wh else "N/A"
+        full_str = f"{bat.full_charge_capacity_wh:.2f} Wh" if bat.full_charge_capacity_wh else missing_lbl
         self.full_cap_legend.setText(f"🟢 Full charge capacity: {full_str}")
 
-        design_str = f"{bat.design_capacity_wh:.2f} Wh" if bat.design_capacity_wh else "N/A"
+        design_str = f"{bat.design_capacity_wh:.2f} Wh" if bat.design_capacity_wh else missing_lbl
         self.design_cap_legend.setText(f"⚪ Original design capacity: {design_str}")
 
         # 2. Update Temperature Card (STRICTLY BATTERY ONLY)
@@ -1039,7 +1177,7 @@ class MainWindow(QMainWindow):
             temp_c = bat.temperature_c
             temp_f = bat.temperature_f or ((temp_c * 9.0 / 5.0) + 32.0)
             self.temp_title_lbl.setText(f"Temperature: {temp_c:.0f}°C / {temp_f:.1f}°F")
-            self.temp_bar.set_temperature(temp_c)
+            self.temp_bar.set_temperature(temp_c, sudo_active=sudo_active)
 
             if temp_c < 10.0:
                 self.temp_badge.setText("⚠️ Cold")
@@ -1084,8 +1222,8 @@ class MainWindow(QMainWindow):
                 self.temp_badge.setVisible(False)
                 self.temp_alert_frame.setVisible(False)
         else:
-            self.temp_title_lbl.setText("Temperature: N/A")
-            self.temp_bar.set_temperature(None)
+            self.temp_title_lbl.setText(f"Temperature: {missing_lbl}")
+            self.temp_bar.set_temperature(None, sudo_active=sudo_active)
             self.temp_badge.setVisible(False)
             self.temp_alert_frame.setVisible(False)
 
@@ -1113,7 +1251,7 @@ class MainWindow(QMainWindow):
                 )
                 badge_lbl.setVisible(True)
         else:
-            self.row_capacity_comparison.setText("N/A")
+            self.row_capacity_comparison.setText(missing_lbl)
 
         # Charge cycles with High (>1000) and Very High (>2000) rules
         cycles_badge = getattr(self, "row_cycles_badge", None)
@@ -1138,11 +1276,13 @@ class MainWindow(QMainWindow):
                 else:
                     cycles_badge.setVisible(False)
         elif bat.cycle_count == 0:
-            self.row_cycles.setText("0 (EC unmetered)")
+            self.row_cycles.setText(
+                "0 (EC unmetered)" if sudo_active else "Sudo access needed (sysfs: 0)"
+            )
             if cycles_badge:
                 cycles_badge.setVisible(False)
         else:
-            self.row_cycles.setText("N/A")
+            self.row_cycles.setText(missing_lbl)
             if cycles_badge:
                 cycles_badge.setVisible(False)
 
@@ -1154,13 +1294,21 @@ class MainWindow(QMainWindow):
         if bat.power_rate_w is not None:
             self.row_power_rate.setText(f"{bat.power_rate_w:.2f} W")
         else:
-            self.row_power_rate.setText("N/A")
+            self.row_power_rate.setText(missing_lbl)
 
         if bat.voltage_v is not None:
             min_str = f" (Min: {bat.voltage_min_design_v:.2f} V)" if bat.voltage_min_design_v else ""
-            self.row_voltage.setText(f"{bat.voltage_v:.2f} V{min_str}")
+            v_str = (
+                f"{bat.voltage_v:.3f} V"
+                if round(bat.voltage_v, 2) != bat.voltage_v
+                else f"{bat.voltage_v:.2f} V"
+            )
+            self.row_voltage.setText(f"{v_str}{min_str}")
         else:
-            self.row_voltage.setText("N/A")
+            self.row_voltage.setText(missing_lbl)
+
+        self.row_manufacture_date.setText(bat.manufacture_date or missing_lbl)
+        self.row_first_use_date.setText(bat.first_use_date or missing_lbl)
 
         model_parts = []
         if bat.manufacturer and bat.manufacturer != "Unknown":
@@ -1231,5 +1379,14 @@ class MainWindow(QMainWindow):
         self._refresh_ui_state()
 
     def closeEvent(self, event) -> None:
+        self.refresh_timer.stop()
+        self.profile_mgr.monitor.remove_callback(self._on_monitor_update)
         self.profile_mgr.monitor.stop()
+        self.profile_mgr.disable_sudo_ec()
+        if self._profile_thread is not None and self._profile_thread.isRunning():
+            self._profile_thread.quit()
+            self._profile_thread.wait(2000)
+        if self._sudo_thread is not None and self._sudo_thread.isRunning():
+            self._sudo_thread.quit()
+            self._sudo_thread.wait(2000)
         super().closeEvent(event)

@@ -68,23 +68,31 @@ def generate_diagnostic_report(profile_mgr: ProfileManager) -> str:
     for ac in snap.ac_adapters:
         lines.append(f"  • {ac.name}: path={ac.path}, online={ac.online}")
 
+    missing_lbl = "N/A" if snap.sudo_access_active else "Sudo access needed"
+    lines.append(f"Sudo EC Telemetry Active: {snap.sudo_access_active}")
     lines.append(f"Batteries Count: {len(snap.batteries)}")
     for b in snap.batteries:
         lines.append(f"  • {b.name}:")
         lines.append(f"      present: {b.present}")
         lines.append(f"      capacity: {b.capacity}%")
         lines.append(f"      status: {b.status}")
-        health_str = f"{b.health_percent}% ({b.health_grade})" if b.health_percent is not None else "N/A"
+        health_str = f"{b.health_percent}% ({b.health_grade})" if b.health_percent is not None else missing_lbl
         lines.append(f"      battery_health: {health_str}")
-        lines.append(f"      design_capacity: {b.design_capacity_wh} Wh" if b.design_capacity_wh else "      design_capacity: N/A")
-        lines.append(f"      full_charge_capacity: {b.full_charge_capacity_wh} Wh" if b.full_charge_capacity_wh else "      full_charge_capacity: N/A")
-        lines.append(f"      remaining_capacity: {b.remaining_capacity_wh} Wh" if b.remaining_capacity_wh else "      remaining_capacity: N/A")
-        temp_str = f"{b.temperature_c} °C ({b.temperature_source})" if b.temperature_c is not None else "N/A"
+        lines.append(f"      design_capacity: {b.design_capacity_wh} Wh" if b.design_capacity_wh else f"      design_capacity: {missing_lbl}")
+        lines.append(f"      full_charge_capacity: {b.full_charge_capacity_wh} Wh" if b.full_charge_capacity_wh else f"      full_charge_capacity: {missing_lbl}")
+        lines.append(f"      remaining_capacity: {b.remaining_capacity_wh} Wh" if b.remaining_capacity_wh else f"      remaining_capacity: {missing_lbl}")
+        temp_str = f"{b.temperature_c} °C ({b.temperature_source})" if b.temperature_c is not None else missing_lbl
         lines.append(f"      temperature: {temp_str}")
-        lines.append(f"      power_rate: {b.power_rate_w} W" if b.power_rate_w is not None else "      power_rate: N/A")
-        lines.append(f"      voltage_now: {b.voltage_v} V" if b.voltage_v is not None else "      voltage_now: N/A")
-        lines.append(f"      voltage_min_design: {b.voltage_min_design_v} V" if b.voltage_min_design_v is not None else "      voltage_min_design: N/A")
-        lines.append(f"      cycle_count: {b.cycle_count if b.cycle_count is not None else 'N/A'}")
+        lines.append(f"      power_rate: {b.power_rate_w} W" if b.power_rate_w is not None else f"      power_rate: {missing_lbl}")
+        lines.append(f"      voltage_now: {b.voltage_v} V" if b.voltage_v is not None else f"      voltage_now: {missing_lbl}")
+        lines.append(f"      voltage_min_design: {b.voltage_min_design_v} V" if b.voltage_min_design_v is not None else f"      voltage_min_design: {missing_lbl}")
+        if b.cycle_count == 0 and not snap.sudo_access_active:
+            cycles_str = "Sudo access needed (sysfs: 0)"
+        else:
+            cycles_str = str(b.cycle_count) if b.cycle_count is not None else missing_lbl
+        lines.append(f"      cycle_count: {cycles_str}")
+        lines.append(f"      manufacture_date: {b.manufacture_date or missing_lbl}")
+        lines.append(f"      first_use_date: {b.first_use_date or missing_lbl}")
         lines.append(f"      manufacturer: {b.manufacturer}")
         lines.append(f"      model_name: {b.model_name}")
         lines.append(f"      technology: {b.technology}")

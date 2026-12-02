@@ -91,8 +91,21 @@ echo "Found Python: $PYTHON_EXEC ($PYTHON_VERSION)"
 PYSIDE_INSTALLED=false
 if "$PYTHON_EXEC" -c "import PySide6" >/dev/null 2>&1; then
     PYSIDE_INSTALLED=true
+elif [ -f "$HOME/.local/share/lenovo-conservation/venv/bin/python" ] && "$HOME/.local/share/lenovo-conservation/venv/bin/python" -c "import PySide6" >/dev/null 2>&1; then
+    PYTHON_EXEC="$HOME/.local/share/lenovo-conservation/venv/bin/python"
+    PYSIDE_INSTALLED=true
 elif [ -f "$PROJECT_ROOT/.venv/bin/python" ] && "$PROJECT_ROOT/.venv/bin/python" -c "import PySide6" >/dev/null 2>&1; then
-    PYTHON_EXEC="$PROJECT_ROOT/.venv/bin/python"
+    # Copy site-packages from project venv to home venv if needed
+    if [ "$MODE" == "user" ]; then
+        VENV_DIR="$HOME/.local/share/lenovo-conservation/venv"
+        if [ ! -d "$VENV_DIR" ]; then
+            python3 -m venv "$VENV_DIR"
+        fi
+        cp -a "$PROJECT_ROOT/.venv/lib/"*"/site-packages/"* "$VENV_DIR/lib/"*"/site-packages/" 2>/dev/null || true
+        PYTHON_EXEC="$VENV_DIR/bin/python"
+    else
+        PYTHON_EXEC="$PROJECT_ROOT/.venv/bin/python"
+    fi
     PYSIDE_INSTALLED=true
 fi
 

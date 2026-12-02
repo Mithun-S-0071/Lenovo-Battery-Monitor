@@ -155,9 +155,16 @@ class SettingsDialog(QDialog):
 
         # Persist updated settings
         from lenovo_conservation.service import LenovoConservationService
-        svc = LenovoConservationService()
+        svc = LenovoConservationService(
+            state_file=self.profile_mgr.state_file,
+            pid_file=self.profile_mgr.pid_file,
+            detector=self.profile_mgr.detector,
+            controller=self.profile_mgr.controller,
+            helper=self.profile_mgr.helper,
+        )
         svc.persistent_state.smart80_upper = upper
         svc.persistent_state.smart80_lower = lower
         svc.save_state()
+        self.profile_mgr.notify_daemon_reload()
 
         self.accept()

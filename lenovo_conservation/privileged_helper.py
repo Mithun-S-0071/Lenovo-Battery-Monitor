@@ -10,9 +10,11 @@ import logging
 import os
 import shutil
 import subprocess
+import threading
 from dataclasses import dataclass
 from typing import Optional
 
+from lenovo_conservation.ec_reader import read_ec_bytes_direct
 from lenovo_conservation.lenovo_control import ControlResult
 
 logger = logging.getLogger("lenovo_conservation.privileged_helper")
@@ -83,6 +85,9 @@ class PrivilegedHelper:
 
     def __init__(self, helper_path: Optional[str] = None):
         self.helper_path = helper_path or self._find_helper_path()
+        self._ec_lock = threading.Lock()
+        self._ec_proc: Optional[subprocess.Popen] = None
+        self._ec_enabled = (os.geteuid() == 0)
 
     def _find_helper_path(self) -> Optional[str]:
         """Locate the helper binary in standard system or local project locations."""
@@ -147,30 +152,10 @@ class PrivilegedHelper:
                 requires_elevation=True,
             )
 
-        helper = self.helper_path or self._find_helper_path()
-        if not helper:
-            # Fallback to invoking python module directly with pkexec if standalone helper not yet installed
-            python_bin = shutil.which("python3") or "python3"
-            cmd = [
-                pkexec_bin,
-                python_bin,
-                "-m",
-                "lenovo_conservation.privileged_helper",
-                "write",
-                path,
-                value,
-            ]
-        else:
-            cmd = [pkexec_bin, helper, "write", path, value]
+        cmd, env = self._build_pkexec_cmd(["write", path, value], pkexec_bin)
 
         logger.info("Executing privileged command: %s", " ".join(cmd))
         try:
-            # Add PYTHONPATH to environment if needed
-            env = os.environ.copy()
-            proj_root = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
-            existing_pythonpath = env.get("PYTHONPATH", "")
-            env["PYTHONPATH"] = f"{proj_root}:{existing_pythonpath}" if existing_pythonpath else proj_root
-
             res = subprocess.run(
                 cmd,
                 capture_output=True,
@@ -212,6 +197,157 @@ class PrivilegedHelper:
                 message=f"Error executing privileged helper: {e}",
             )
 
+    def _build_pkexec_cmd(
+        self, args: list[str], pkexec_bin: str
+    ) -> tuple[list[str], dict[str, str]]:
+        """Build pkexec command and environment for invoking the privileged helper."""
+        helper = self.helper_path or self._find_helper_path()
+        if not helper:
+            python_bin = shutil.which("python3") or "python3"
+            cmd = [
+                pkexec_bin,
+                python_bin,
+                "-m",
+                "lenovo_conservation.privileged_helper",
+                *args,
+            ]
+        else:
+            cmd = [pkexec_bin, helper, *args]
+
+        env = os.environ.copy()
+        proj_root = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+        existing_pythonpath = env.get("PYTHONPATH", "")
+        env["PYTHONPATH"] = f"{proj_root}:{existing_pythonpath}" if existing_pythonpath else proj_root
+        return cmd, env
+
+    @property
+    def is_sudo_ec_active(self) -> bool:
+        """Return True if running as root or an elevated EC helper bridge is alive."""
+        if os.geteuid() == 0:
+            return True
+        with self._ec_lock:
+            return (
+                self._ec_enabled
+                and self._ec_proc is not None
+                and self._ec_proc.poll() is None
+            )
+
+    def enable_sudo_ec(self) -> tuple[bool, str]:
+        """Authorize once via pkexec and start persistent EC reader bridge."""
+        if os.geteuid() == 0:
+            data, err = read_ec_bytes_direct()
+            return (data is not None), err
+
+        with self._ec_lock:
+            if self._ec_proc is not None and self._ec_proc.poll() is None and self._ec_enabled:
+                return True, ""
+
+            pkexec_bin = shutil.which("pkexec")
+            if not pkexec_bin:
+                return False, "Privilege escalation tool 'pkexec' not found. Please install polkit."
+
+            cmd, env = self._build_pkexec_cmd(["ec-bridge"], pkexec_bin)
+            logger.info("Starting privileged EC bridge: %s", " ".join(cmd))
+            try:
+                proc = subprocess.Popen(
+                    cmd,
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    env=env,
+                )
+            except Exception as e:
+                return False, f"Failed to start elevated helper: {e}"
+
+            self._ec_proc = proc
+            self._ec_enabled = True
+            data, err = self._query_bridge_locked()
+            if data is None:
+                self._stop_bridge_locked()
+                return False, err or "Failed to read EC data with elevated access."
+            return True, ""
+
+    def disable_sudo_ec(self) -> None:
+        """Shut down the elevated EC helper bridge."""
+        if os.geteuid() == 0:
+            return
+        with self._ec_lock:
+            self._stop_bridge_locked()
+
+    def _stop_bridge_locked(self) -> None:
+        self._ec_enabled = False
+        proc = self._ec_proc
+        self._ec_proc = None
+        if proc is None:
+            return
+        try:
+            if proc.poll() is None and proc.stdin:
+                proc.stdin.write("QUIT\n")
+                proc.stdin.flush()
+        except OSError:
+            pass
+        for stream in (proc.stdin, proc.stdout, proc.stderr):
+            if stream:
+                try:
+                    stream.close()
+                except OSError:
+                    pass
+        try:
+            proc.wait(timeout=1.5)
+        except Exception:
+            try:
+                proc.terminate()
+            except OSError:
+                pass
+
+    def _query_bridge_locked(self) -> tuple[Optional[bytes], str]:
+        proc = self._ec_proc
+        if proc is None or proc.poll() is not None or not proc.stdin or not proc.stdout:
+            return None, "Elevated helper process is not running."
+
+        try:
+            proc.stdin.write("READ_EC\n")
+            proc.stdin.flush()
+            line = proc.stdout.readline()
+        except OSError as e:
+            return None, f"Elevated helper communication failed: {e}"
+
+        if not line:
+            rc = proc.wait(timeout=1.5) if proc.poll() is None else proc.returncode
+            stderr_txt = ""
+            if proc.stderr:
+                try:
+                    stderr_txt = proc.stderr.read().strip()
+                except OSError:
+                    pass
+            if rc in (126, 127):
+                return None, "Authentication was canceled or denied by the user."
+            return None, stderr_txt or f"Elevated helper exited unexpectedly (code {rc})."
+
+        resp = line.strip()
+        if resp.startswith("OK:"):
+            try:
+                return bytes.fromhex(resp[3:]), ""
+            except ValueError:
+                return None, "Invalid EC response from elevated helper."
+        if resp.startswith("ERR:"):
+            return None, resp[4:]
+        return None, f"Unexpected response from elevated helper: {resp}"
+
+    def read_ec_bytes(self) -> tuple[Optional[bytes], str]:
+        """Read 256-byte EC dump if root or sudo EC session is active."""
+        if os.geteuid() == 0:
+            return read_ec_bytes_direct()
+
+        with self._ec_lock:
+            if not self._ec_enabled or self._ec_proc is None:
+                return None, "Sudo access needed."
+            data, err = self._query_bridge_locked()
+            if data is None and self._ec_proc is not None and self._ec_proc.poll() is not None:
+                self._stop_bridge_locked()
+            return data, err
+
 
 # CLI entry point when invoked as a helper script or via pkexec
 def main_helper() -> int:
@@ -219,7 +355,7 @@ def main_helper() -> int:
     import sys
 
     if len(sys.argv) < 2:
-        sys.stderr.write("Usage: lenovo-conservation-helper write <path> <value>\n")
+        sys.stderr.write("Usage: lenovo-conservation-helper <write|read-ec|ec-bridge> ...\n")
         return 1
 
     subcmd = sys.argv[1]
@@ -246,6 +382,35 @@ def main_helper() -> int:
         except Exception as e:
             sys.stderr.write(f"Write error: {e}\n")
             return 3
+
+    if subcmd == "read-ec":
+        data, err = read_ec_bytes_direct()
+        if data is None:
+            sys.stderr.write(f"{err}\n")
+            return 4
+        sys.stdout.write(f"OK:{data.hex()}\n")
+        sys.stdout.flush()
+        return 0
+
+    if subcmd == "ec-bridge":
+        while True:
+            line = sys.stdin.readline()
+            if not line:
+                break
+            cmd = line.strip()
+            if cmd == "QUIT":
+                break
+            if cmd == "READ_EC":
+                data, err = read_ec_bytes_direct()
+                if data is None:
+                    sys.stdout.write(f"ERR:{err}\n")
+                else:
+                    sys.stdout.write(f"OK:{data.hex()}\n")
+                sys.stdout.flush()
+            else:
+                sys.stdout.write(f"ERR:Unknown bridge command: {cmd}\n")
+                sys.stdout.flush()
+        return 0
 
     sys.stderr.write(f"Unknown subcommand: {subcmd}\n")
     return 1

@@ -84,24 +84,34 @@ def run_status(mgr: ProfileManager) -> int:
     active_prof = mgr.get_active_profile()
     health = mgr.get_service_health()
     bat = snap.primary_battery
+    missing_lbl = "N/A" if snap.sudo_access_active else "Sudo access needed"
 
     print(f"Laptop Model:     {caps.laptop_vendor} {caps.product_version or caps.product_name}")
     print(f"Capability:       {caps.state.value}")
     print(f"Active Profile:   {active_prof.value}")
     print(f"Battery Capacity: {snap.capacity}% ({snap.status})")
     if bat:
-        health_str = f"{bat.health_percent}% ({bat.health_grade})" if bat.health_percent is not None else "N/A"
+        health_str = f"{bat.health_percent}% ({bat.health_grade})" if bat.health_percent is not None else missing_lbl
         print(f"Battery Health:   {health_str}")
-        if bat.design_capacity_wh:
-            print(f"Design Capacity:  {bat.design_capacity_wh} Wh")
-        if bat.full_charge_capacity_wh:
-            print(f"Full Charge Cap:  {bat.full_charge_capacity_wh} Wh")
-        if bat.remaining_capacity_wh:
-            print(f"Remaining Cap:    {bat.remaining_capacity_wh} Wh")
+        print(f"Design Capacity:  {bat.design_capacity_wh} Wh" if bat.design_capacity_wh else f"Design Capacity:  {missing_lbl}")
+        print(f"Full Charge Cap:  {bat.full_charge_capacity_wh} Wh" if bat.full_charge_capacity_wh else f"Full Charge Cap:  {missing_lbl}")
+        print(f"Remaining Cap:    {bat.remaining_capacity_wh} Wh" if bat.remaining_capacity_wh else f"Remaining Cap:    {missing_lbl}")
         if bat.temperature_c is not None:
             print(f"Temperature:      {bat.temperature_c} °C ({bat.temperature_source})")
+        else:
+            print(f"Temperature:      {missing_lbl}")
+        if bat.cycle_count == 0 and not snap.sudo_access_active:
+            print("Cycle Count:      Sudo access needed (sysfs: 0)")
+        elif bat.cycle_count is not None:
+            print(f"Cycle Count:      {bat.cycle_count}")
+        else:
+            print(f"Cycle Count:      {missing_lbl}")
         if bat.power_rate_w is not None:
             print(f"Power Rate:       {bat.power_rate_w} W")
+        else:
+            print(f"Power Rate:       {missing_lbl}")
+        print(f"Manufacture Date: {bat.manufacture_date or missing_lbl}")
+        print(f"First Use Date:   {bat.first_use_date or missing_lbl}")
     print(f"AC Connected:     {snap.ac_online}")
     print(f"Daemon Running:   {health.is_running} (PID: {health.pid or 'N/A'})")
     if health.state.last_action:

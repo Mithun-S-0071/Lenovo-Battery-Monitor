@@ -13,8 +13,10 @@ import logging
 import os
 import signal
 import sys
+import tempfile
+import threading
 import time
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, fields
 from enum import Enum
 from pathlib import Path
 from typing import Optional
@@ -73,7 +75,11 @@ def get_pid_file_path() -> str:
     if os.geteuid() == 0:
         os.makedirs("/run/lenovo-conservation", exist_ok=True)
         return "/run/lenovo-conservation/service.pid"
-    user_runtime = os.environ.get("XDG_RUNTIME_DIR", f"/tmp/lenovo-conservation-{os.getuid()}")
+    xdg_runtime = os.environ.get("XDG_RUNTIME_DIR")
+    if xdg_runtime:
+        user_runtime = os.path.join(xdg_runtime, "lenovo-conservation")
+    else:
+        user_runtime = f"/tmp/lenovo-conservation-{os.getuid()}"
     os.makedirs(user_runtime, exist_ok=True)
     return os.path.join(user_runtime, "service.pid")
 
@@ -232,6 +238,10 @@ class LenovoConservationService:
         self.controller = controller or LenovoHardwareController(privileged_helper=self.helper)
         self.monitor = BatteryMonitor(detector=self.detector)
 
+        self._state_lock = threading.RLock()
+        self._last_state_mtime: Optional[float] = None
+        self._reload_requested = False
+
         self.persistent_state = self._load_state()
 
         self.smart80 = Smart80Controller(
@@ -248,31 +258,83 @@ class LenovoConservationService:
         """Load persistent state from disk."""
         if os.path.isfile(self.state_file):
             try:
+                mtime = os.path.getmtime(self.state_file)
                 with open(self.state_file, "r", encoding="utf-8") as f:
-                    data = json.load(f)
-                    return ServicePersistentState(**data)
+                    raw = json.load(f)
+                valid_keys = {fld.name for fld in fields(ServicePersistentState)}
+                filtered = {k: v for k, v in raw.items() if k in valid_keys}
+                self._last_state_mtime = mtime
+                return ServicePersistentState(**filtered)
             except Exception as e:
                 logger.warning("Failed to load state file (%s), using defaults", e)
         return ServicePersistentState()
 
+    def _reload_state_if_modified(self, force: bool = False) -> bool:
+        """Reload state.json if another process (e.g. GUI or CLI) updated it."""
+        with self._state_lock:
+            if not os.path.isfile(self.state_file):
+                return False
+            try:
+                mtime = os.path.getmtime(self.state_file)
+            except OSError:
+                return False
+            if not force and self._last_state_mtime is not None and mtime == self._last_state_mtime:
+                return False
+
+            prev_cfg = (
+                self.persistent_state.active_profile,
+                self.persistent_state.smart80_upper,
+                self.persistent_state.smart80_lower,
+            )
+            new_state = self._load_state()
+            new_cfg = (
+                new_state.active_profile,
+                new_state.smart80_upper,
+                new_state.smart80_lower,
+            )
+            self.persistent_state = new_state
+            self.smart80.upper_threshold = new_state.smart80_upper
+            self.smart80.lower_threshold = new_state.smart80_lower
+            if new_cfg != prev_cfg:
+                self.smart80.consecutive_errors = 0
+                logger.info(
+                    "Reloaded updated configuration (profile=%s, range=%d%%-%d%%).",
+                    new_state.active_profile,
+                    new_state.smart80_lower,
+                    new_state.smart80_upper,
+                )
+                return True
+            return False
+
     def save_state(self) -> None:
-        """Atomically persist state to disk."""
-        tmp_file = f"{self.state_file}.tmp.{os.getpid()}"
-        try:
-            self.persistent_state.last_updated = time.time()
-            data = asdict(self.persistent_state)
-            with open(tmp_file, "w", encoding="utf-8") as f:
-                json.dump(data, f, indent=2)
-                f.flush()
-                os.fsync(f.fileno())
-            os.replace(tmp_file, self.state_file)
-        except Exception as e:
-            logger.error("Failed to persist service state to %s: %s", self.state_file, e)
-            if os.path.exists(tmp_file):
-                try:
-                    os.remove(tmp_file)
-                except OSError:
-                    pass
+        """Atomically persist state to disk in a thread-safe manner."""
+        with self._state_lock:
+            state_dir = os.path.dirname(os.path.abspath(self.state_file))
+            os.makedirs(state_dir, exist_ok=True)
+            tmp_file: Optional[str] = None
+            try:
+                self.persistent_state.last_updated = time.time()
+                data = asdict(self.persistent_state)
+                with tempfile.NamedTemporaryFile(
+                    mode="w",
+                    encoding="utf-8",
+                    dir=state_dir,
+                    prefix=f".{os.path.basename(self.state_file)}.tmp.",
+                    delete=False,
+                ) as f:
+                    tmp_file = f.name
+                    json.dump(data, f, indent=2)
+                    f.flush()
+                    os.fsync(f.fileno())
+                os.replace(tmp_file, self.state_file)
+                self._last_state_mtime = os.path.getmtime(self.state_file)
+            except Exception as e:
+                logger.error("Failed to persist service state to %s: %s", self.state_file, e)
+                if tmp_file and os.path.exists(tmp_file):
+                    try:
+                        os.remove(tmp_file)
+                    except OSError:
+                        pass
 
     def acquire_pid_lock(self) -> bool:
         """Acquire an exclusive lock on the PID file to prevent duplicate daemons."""
@@ -351,28 +413,55 @@ class LenovoConservationService:
 
         elif profile == ChargingProfile.SMART_80:
             # Immediate evaluation for Smart 80%
+            self.smart80.consecutive_errors = 0
             snap = self.monitor.get_snapshot()
             state, action = self.smart80.evaluate(snap)
-            res = ControlResult(
-                success=True,
-                message=f"Smart 80% controller active. {action}",
-            )
+            if state == ControllerState.ERROR:
+                res = ControlResult(
+                    success=False,
+                    message=action,
+                    requires_elevation=("Permission denied" in action or "Authentication" in action),
+                )
+            else:
+                with self._state_lock:
+                    self.persistent_state.last_controller_state = state.value
+                    self.persistent_state.last_action = action
+                    self.persistent_state.consecutive_errors = self.smart80.consecutive_errors
+                res = ControlResult(
+                    success=True,
+                    message=f"Smart 80% controller active. {action}",
+                )
 
         if res.success:
-            self.persistent_state.active_profile = profile.value
+            with self._state_lock:
+                self.persistent_state.active_profile = profile.value
+                if profile != ChargingProfile.SMART_80:
+                    self.persistent_state.last_controller_state = ControllerState.DISABLED.value
+                    self.persistent_state.last_action = res.message
+                    self.persistent_state.consecutive_errors = 0
             self.save_state()
 
         return res
 
     def _on_power_supply_change(self, snapshot: PowerSupplySnapshot) -> None:
         """Handle power supply update from BatteryMonitor."""
-        active_prof = self.persistent_state.active_profile
+        self._reload_state_if_modified()
+
+        with self._state_lock:
+            active_prof = self.persistent_state.active_profile
+            prev_state = self.persistent_state.last_controller_state
+            prev_action = self.persistent_state.last_action
+            prev_errors = self.persistent_state.consecutive_errors
 
         if active_prof == ChargingProfile.SMART_80.value:
             state, action = self.smart80.evaluate(snapshot)
-            self.persistent_state.last_controller_state = state.value
-            self.persistent_state.last_action = action
-            self.save_state()
+            cur_errors = self.smart80.consecutive_errors
+            if (state.value, action, cur_errors) != (prev_state, prev_action, prev_errors):
+                with self._state_lock:
+                    self.persistent_state.last_controller_state = state.value
+                    self.persistent_state.last_action = action
+                    self.persistent_state.consecutive_errors = cur_errors
+                self.save_state()
 
     def run_daemon(self) -> None:
         """Run the service loop indefinitely."""
@@ -384,26 +473,36 @@ class LenovoConservationService:
         def sig_handler(signum, frame):
             logger.info("Service received signal %s, stopping...", signum)
             self._running = False
-            self.monitor.stop()
+
+        def reload_handler(signum, frame):
+            self._reload_requested = True
 
         signal.signal(signal.SIGINT, sig_handler)
         signal.signal(signal.SIGTERM, sig_handler)
+        if hasattr(signal, "SIGHUP"):
+            signal.signal(signal.SIGHUP, reload_handler)
 
         logger.info("Starting Lenovo Conservation Service (profile: %s)...", self.persistent_state.active_profile)
 
-        # Register callback and start monitor
-        self.monitor.add_callback(self._on_power_supply_change)
-        self.monitor.start()
-
-        # Enforce current profile on startup (recovery after reboot)
+        # Enforce current profile on startup before monitor threads start
         try:
             current_profile = ChargingProfile(self.persistent_state.active_profile)
             self.set_active_profile(current_profile)
         except Exception as e:
             logger.error("Failed to restore active profile on startup: %s", e)
 
+        # Register callback and start monitor
+        self.monitor.add_callback(self._on_power_supply_change)
+        self.monitor.start()
+
         try:
             while self._running:
+                if self._reload_requested or self._reload_state_if_modified():
+                    self._reload_requested = False
+                    self._reload_state_if_modified(force=True)
+                    if self.persistent_state.active_profile == ChargingProfile.SMART_80.value:
+                        snap = self.monitor.get_snapshot()
+                        self._on_power_supply_change(snap)
                 time.sleep(1.0)
         finally:
             self.monitor.stop()

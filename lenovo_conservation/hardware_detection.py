@@ -69,6 +69,8 @@ class BatteryInfo:
     capacity_level: str = "Unknown"
     temperature_c: Optional[float] = None
     temperature_source: str = "Not reported by hardware"
+    manufacture_date: Optional[str] = None
+    first_use_date: Optional[str] = None
 
     @property
     def design_capacity_wh(self) -> Optional[float]:
@@ -115,7 +117,7 @@ class BatteryInfo:
     def voltage_v(self) -> Optional[float]:
         """Current voltage in Volts."""
         if self.voltage_now:
-            return round(self.voltage_now / 1_000_000.0, 2)
+            return round(self.voltage_now / 1_000_000.0, 3)
         return None
 
     @property

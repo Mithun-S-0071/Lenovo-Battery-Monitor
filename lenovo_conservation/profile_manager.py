@@ -10,7 +10,9 @@ import json
 import logging
 import os
 import shutil
+import signal
 import subprocess
+import sys
 from dataclasses import dataclass
 from typing import List, Optional
 
@@ -55,11 +57,24 @@ class ProfileManager:
         self.detector = detector or HardwareDetector()
         self.helper = helper or PrivilegedHelper()
         self.controller = controller or LenovoHardwareController(privileged_helper=self.helper)
-        self.monitor = BatteryMonitor(detector=self.detector)
+        self.monitor = BatteryMonitor(detector=self.detector, privileged_helper=self.helper)
 
         self.caps: HardwareCapabilities = self.detector.detect()
         self.state_file = get_state_file_path()
         self.pid_file = get_pid_file_path()
+
+    @property
+    def is_sudo_ec_active(self) -> bool:
+        """Return True if elevated EC battery telemetry access is active."""
+        return self.monitor.is_sudo_ec_active
+
+    def enable_sudo_ec(self) -> tuple[bool, str]:
+        """Enable elevated EC battery telemetry via pkexec/root."""
+        return self.monitor.enable_sudo_ec()
+
+    def disable_sudo_ec(self) -> None:
+        """Disable elevated EC battery telemetry."""
+        self.monitor.disable_sudo_ec()
 
     def refresh_hardware(self) -> HardwareCapabilities:
         """Re-probe hardware interfaces and return updated capabilities."""
@@ -108,39 +123,57 @@ class ProfileManager:
             try:
                 with open(self.pid_file, "r", encoding="utf-8") as f:
                     content = f.read().strip()
-                    if content:
-                        candidate_pid = int(content)
-                        # Check if process is alive
-                        try:
-                            os.kill(candidate_pid, 0)
-                            is_running = True
-                            pid = candidate_pid
-                        except OSError:
-                            pass
-            except Exception:
+                if content:
+                    candidate_pid = int(content)
+                    # Check if process is alive and matches lenovo_conservation
+                    os.kill(candidate_pid, 0)
+                    cmdline_path = f"/proc/{candidate_pid}/cmdline"
+                    pid_matches = True
+                    if os.path.isfile(cmdline_path):
+                        with open(cmdline_path, "r", encoding="utf-8", errors="replace") as cf:
+                            cmdline = cf.read().replace("\x00", " ")
+                        pid_matches = (
+                            "lenovo_conservation" in cmdline
+                            or "lenovo-conservation" in cmdline
+                        )
+                    if pid_matches:
+                        is_running = True
+                        pid = candidate_pid
+            except (OSError, ValueError):
                 pass
 
-        # Check systemd status if systemctl exists
+        # Check systemd status if systemctl exists (prefer --user for non-root)
         systemd_enabled = False
-        if shutil.which("systemctl"):
-            try:
-                res = subprocess.run(
-                    ["systemctl", "is-enabled", "lenovo-conservation.service"],
-                    capture_output=True,
-                    text=True,
-                    timeout=2,
-                )
-                systemd_enabled = (res.returncode == 0)
-                if not is_running:
-                    active_res = subprocess.run(
-                        ["systemctl", "is-active", "lenovo-conservation.service"],
+        systemctl_bin = shutil.which("systemctl")
+        if systemctl_bin:
+            unit_cmds = (
+                [[systemctl_bin, "--user"], [systemctl_bin]]
+                if os.geteuid() != 0
+                else [[systemctl_bin]]
+            )
+            for base_cmd in unit_cmds:
+                try:
+                    res = subprocess.run(
+                        [*base_cmd, "is-enabled", "lenovo-conservation.service"],
                         capture_output=True,
                         text=True,
                         timeout=2,
                     )
-                    is_running = (active_res.stdout.strip() == "active")
-            except Exception:
-                pass
+                    if res.returncode == 0:
+                        systemd_enabled = True
+                    if not is_running:
+                        active_res = subprocess.run(
+                            [*base_cmd, "is-active", "lenovo-conservation.service"],
+                            capture_output=True,
+                            text=True,
+                            timeout=2,
+                        )
+                        if active_res.stdout.strip() == "active":
+                            is_running = True
+                    if systemd_enabled or is_running:
+                        break
+                except Exception:
+                    pass
 
         state = self.get_persistent_state()
         return ServiceHealth(
@@ -149,6 +182,15 @@ class ProfileManager:
             systemd_enabled=systemd_enabled,
             state=state,
         )
+
+    def notify_daemon_reload(self) -> None:
+        """Signal a running background daemon to reload state.json immediately."""
+        health = self.get_service_health()
+        if health.is_running and health.pid and hasattr(signal, "SIGHUP"):
+            try:
+                os.kill(health.pid, signal.SIGHUP)
+            except OSError:
+                pass
 
     def apply_profile(self, profile: ChargingProfile) -> ControlResult:
         """Apply the requested charging profile to hardware and service."""
@@ -172,12 +214,14 @@ class ProfileManager:
         )
         res = service.set_active_profile(profile)
 
-        # If Smart 80% is chosen and background daemon is not yet running, notify user or launch
-        if profile == ChargingProfile.SMART_80 and res.success:
-            health = self.get_service_health()
-            if not health.is_running:
-                # Attempt to launch user background daemon or systemd service
-                self.ensure_background_service_running()
+        if res.success:
+            if profile == ChargingProfile.SMART_80:
+                if self.get_service_health().is_running:
+                    self.notify_daemon_reload()
+                else:
+                    self.ensure_background_service_running()
+            else:
+                self.notify_daemon_reload()
 
         return res
 
@@ -188,14 +232,15 @@ class ProfileManager:
             return True
 
         # Check if systemd unit is available and try systemctl
-        if shutil.which("systemctl"):
+        systemctl_bin = shutil.which("systemctl")
+        if systemctl_bin:
+            start_cmd = (
+                [systemctl_bin, "--user", "start", "lenovo-conservation.service"]
+                if os.geteuid() != 0
+                else [systemctl_bin, "start", "lenovo-conservation.service"]
+            )
             try:
-                # Check user service first, then system
-                subprocess.run(
-                    ["systemctl", "--user", "start", "lenovo-conservation.service"],
-                    capture_output=True,
-                    timeout=5,
-                )
+                subprocess.run(start_cmd, capture_output=True, timeout=5)
                 if self.get_service_health().is_running:
                     return True
             except Exception:
@@ -208,15 +253,28 @@ class ProfileManager:
                 os.path.join(os.path.dirname(__file__), "..", "bin", "lenovo-conservation-daemon")
             )
 
-        if os.path.isfile(daemon_bin) and os.access(daemon_bin, os.X_OK):
-            try:
+        try:
+            if os.path.isfile(daemon_bin) and os.access(daemon_bin, os.X_OK):
                 subprocess.Popen(
-                    [sys.executable, daemon_bin, "--daemon"],
+                    [daemon_bin, "--daemon"],
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL,
                     start_new_session=True,
                 )
                 return True
-            except Exception as e:
-                logger.error("Failed to spawn background daemon: %s", e)
+
+            env = os.environ.copy()
+            proj_root = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+            existing_pythonpath = env.get("PYTHONPATH", "")
+            env["PYTHONPATH"] = f"{proj_root}:{existing_pythonpath}" if existing_pythonpath else proj_root
+            subprocess.Popen(
+                [sys.executable, "-m", "lenovo_conservation.service", "--daemon"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                env=env,
+                start_new_session=True,
+            )
+            return True
+        except Exception as e:
+            logger.error("Failed to spawn background daemon: %s", e)
         return False
