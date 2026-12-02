@@ -76,6 +76,25 @@ Configurable upper and lower hysteresis charging thresholds and background daemo
 
 ---
 
+## Hardware Compatibility Notes
+
+### EC-Level Battery Detection
+
+The raw Embedded Controller (EC) battery-reading implementation is currently developed and tested on a specific machine: **Lenovo IdeaPad 330-15ARR**.
+
+- EC register offsets, byte layouts, and decoding logic are based on the firmware and hardware of this particular laptop.
+- Other Lenovo models may use different EC register mappings, firmware layouts, or expose some values through different interfaces. As a result, EC-level readings may be unavailable or incorrect on other devices without adaptation.
+- If EC-level battery detection does not work correctly on your laptop, the model-specific EC reading code may need to be inspected and modified for that hardware. Please share the exact Lenovo model and relevant diagnostic information when reporting compatibility issues.
+- EC-level battery access may require elevated privileges (sudo), depending on the kernel interface and system configuration.
+
+**Important:** EC-level battery detection is separate from Lenovo's battery conservation controls. The conservation-mode features use the supported Lenovo ACPI/sysfs interfaces described below and continue to work normally on supported Lenovo laptops even when model-specific EC readings are unavailable.
+
+### Contributions Welcome
+
+Contributions are welcome! Testing on additional Lenovo models, documenting EC register layouts, adapting EC detection for other hardware, reporting bugs, and improving compatibility all help expand the project's support. Please open an issue or submit a pull request with your model details and findings.
+
+---
+
 ## Hardware Capability States
 
 | Capability State | Hardware Family | Sysfs Interface | Supported Profiles |
